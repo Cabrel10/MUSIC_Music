@@ -24,6 +24,9 @@ pub mod verifier;
 pub mod process;
 pub mod scheduler;
 pub mod gpu;
+pub mod drivers;
+pub mod shell;
+pub mod vga;
 
 pub mod tests;
 

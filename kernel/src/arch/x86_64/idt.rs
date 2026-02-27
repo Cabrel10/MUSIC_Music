@@ -216,9 +216,10 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
     // beyond consuming the byte from the hardware buffer.
     let scancode: u8 = unsafe { port.read() };
 
-    if scancode != 0 {
-        crate::serial_println!("[KEYBOARD] Scancode: 0x{:02x}", scancode);
-    }
+    // Couche 10: Route scancode through the PS/2 keyboard driver
+    // which translates it to ASCII and pushes into the lock-free buffer.
+    // The Cognitive Shell consumes from this buffer.
+    crate::drivers::keyboard::process_scancode(scancode);
 
     // Envoyer EOI au PIC
     // SAFETY: Sends EOI for keyboard IRQ (vector 33). Must be called to

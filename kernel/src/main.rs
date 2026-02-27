@@ -1,8 +1,16 @@
-// Aetherion OS - Kernel Consolidation (Couches 1-9)
+// Aetherion OS - Kernel Consolidation (Couches 1-10)
 // Architecture: x86_64, Bootloader: 0.9.23
 // Modules: GDT(R0+R3), IDT, PIC, TPM/Security, Memory, IPC, VFS, Verifier,
 //          Process Manager (Matriarchal), Priority Scheduler + Aging,
-//          GPU VRAM Stub, Context Switch (ASM), Syscall MSRs
+//          GPU VRAM Stub, Context Switch (ASM), Syscall MSRs,
+//          PS/2 Keyboard Driver, Bilingual Cognitive Shell, Semantic Mapper
+//
+// Couche 10 (Cognitive Shell):
+//   - PS/2 Keyboard driver with Scancode Set 1 translation
+//   - Lock-free keyboard buffer (crossbeam ArrayQueue)
+//   - Bilingual Semantic Mapper (FR/EN keyword similarity)
+//   - Interactive REPL with prompt ACHA>
+//   - Intent publishing to Cognitive Bus (Couche 3)
 //
 // Security hardening:
 //   - Stack protector (__stack_chk_guard / __stack_chk_fail)
@@ -41,14 +49,14 @@ mod verifier;
 mod process;
 mod scheduler;
 mod gpu;
+mod drivers;
+mod shell;
+mod vga;
+
+pub use vga::{VGA, VGA_BUFFER, VGA_WIDTH, VGA_HEIGHT};
 
 // ===== Configuration =====
-const KERNEL_VERSION: &str = "0.9.0-couche9-context-syscall-aging";
-
-// VGA text buffer
-const VGA_BUFFER: *mut u8 = 0xb8000 as *mut u8;
-const VGA_WIDTH: usize = 80;
-const VGA_HEIGHT: usize = 25;
+pub const KERNEL_VERSION: &str = "1.0.0-couche10-cognitive-shell";
 
 // ===== Stack Protector =====
 // GCC/LLVM stack-smashing protection: canary value checked on function return
@@ -91,74 +99,6 @@ macro_rules! serial_println {
             $crate::serial_write("\n");
         }
     };
-}
-
-// ===== VGA Buffer =====
-struct VgaBuffer { row: usize, col: usize, color: u8 }
-
-impl VgaBuffer {
-    const fn new() -> Self { VgaBuffer { row: 0, col: 0, color: 0x0F } }
-
-    fn clear(&mut self) {
-        unsafe {
-            for i in 0..(VGA_WIDTH * VGA_HEIGHT) {
-                let offset = i * 2;
-                core::ptr::write_volatile(VGA_BUFFER.add(offset), b' ');
-                core::ptr::write_volatile(VGA_BUFFER.add(offset + 1), 0x07);
-            }
-        }
-        self.row = 0;
-        self.col = 0;
-    }
-
-    fn write_byte(&mut self, byte: u8) {
-        match byte {
-            b'\n' => { self.row += 1; self.col = 0; }
-            b'\r' => { self.col = 0; }
-            _ => {
-                if self.row >= VGA_HEIGHT {
-                    self.scroll();
-                    self.row = VGA_HEIGHT - 1;
-                    self.col = 0;
-                }
-                let offset = (self.row * VGA_WIDTH + self.col) * 2;
-                unsafe {
-                    core::ptr::write_volatile(VGA_BUFFER.add(offset), byte);
-                    core::ptr::write_volatile(VGA_BUFFER.add(offset + 1), self.color);
-                }
-                self.col += 1;
-                if self.col >= VGA_WIDTH { self.col = 0; self.row += 1; }
-            }
-        }
-    }
-
-    fn write_str(&mut self, s: &str) {
-        for byte in s.bytes() { self.write_byte(byte); }
-    }
-
-    fn scroll(&mut self) {
-        unsafe {
-            for row in 1..VGA_HEIGHT {
-                for col in 0..VGA_WIDTH {
-                    let src = (row * VGA_WIDTH + col) * 2;
-                    let dst = ((row - 1) * VGA_WIDTH + col) * 2;
-                    let ch = core::ptr::read_volatile(VGA_BUFFER.add(src));
-                    let at = core::ptr::read_volatile(VGA_BUFFER.add(src + 1));
-                    core::ptr::write_volatile(VGA_BUFFER.add(dst), ch);
-                    core::ptr::write_volatile(VGA_BUFFER.add(dst + 1), at);
-                }
-            }
-            for col in 0..VGA_WIDTH {
-                let offset = ((VGA_HEIGHT - 1) * VGA_WIDTH + col) * 2;
-                core::ptr::write_volatile(VGA_BUFFER.add(offset), b' ');
-                core::ptr::write_volatile(VGA_BUFFER.add(offset + 1), 0x07);
-            }
-        }
-    }
-}
-
-lazy_static! {
-    static ref VGA: Mutex<VgaBuffer> = Mutex::new(VgaBuffer::new());
 }
 
 // ===== Panic Handler =====
@@ -975,6 +915,22 @@ fn run_syscall_tests() {
 }
 
 // ===================================================================
+// COUCHE 10: SEMANTIC MAPPER TESTS
+// ===================================================================
+fn run_semantic_tests() {
+    serial_write("\n========================================\n");
+    serial_write("[SEMANTIC TESTS] Couche 10 - Bilingual Semantic Mapper\n");
+    serial_write("========================================\n\n");
+
+    let (passed, failed) = shell::semantic::self_test();
+
+    serial_write("\n========================================\n");
+    serial_println!("[SEMANTIC TESTS] {}/{} passed, {} failed", passed, passed + failed, failed);
+    if failed == 0 { serial_write("[SEMANTIC TESTS] ALL TESTS PASSED!\n"); }
+    serial_write("========================================\n");
+}
+
+// ===================================================================
 // METRICS REPORTING
 // ===================================================================
 fn print_system_metrics() {
@@ -1021,30 +977,30 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     serial_write(KERNEL_VERSION);
     serial_write("\n========================================\n\n");
 
-    { let mut vga = VGA.lock(); vga.clear(); vga.write_str("[AETHERION] Couche 9 Boot\n"); }
+    { let mut vga = VGA.lock(); vga.clear(); vga.write_str("[AETHERION] Couche 10 Boot\n"); }
 
     // === Step 1: GDT (Ring 0 + Ring 3) ===
-    serial_write("[1/12] Loading GDT (R0+R3)...\n");
+    serial_write("[1/15] Loading GDT (R0+R3)...\n");
     arch::x86_64::gdt::init();
     serial_write("       [OK] GDT + TSS + Ring 3 selectors\n");
 
     // === Step 2: IDT ===
-    serial_write("[2/12] Loading IDT...\n");
+    serial_write("[2/15] Loading IDT...\n");
     arch::x86_64::idt::init();
     serial_write("       [OK] IDT with 20 handlers\n");
 
     // === Step 3: PIC ===
-    serial_write("[3/12] Initializing PIC...\n");
+    serial_write("[3/15] Initializing PIC...\n");
     arch::x86_64::interrupts::init();
     serial_write("       [OK] PIC remapped (32-47)\n");
 
     // === Step 4: Security ===
-    serial_write("[4/12] Security init...\n");
+    serial_write("[4/15] Security init...\n");
     security::init();
     serial_write("       [OK] TPM stub + PCR0 + stack protector\n");
 
     // === Step 5: Memory (Couche 2) ===
-    serial_write("[5/12] Memory init (Couche 2)...\n");
+    serial_write("[5/15] Memory init (Couche 2)...\n");
     let mut memory_manager = match memory::init(boot_info) {
         Ok(mm) => {
             serial_write("       [OK] Memory manager ready\n");
@@ -1066,7 +1022,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     serial_write("[TEST] All heap tests PASSED!\n");
 
     // === Step 6: Cognitive Bus (IPC) ===
-    serial_write("\n[6/12] Cognitive Bus (IPC)...\n");
+    serial_write("\n[6/15] Cognitive Bus (IPC)...\n");
     serial_println!("       Capacity: {} messages", ipc::bus::capacity());
 
     // IPC quick test: publish/consume
@@ -1082,12 +1038,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     }
 
     // === Step 7: VFS (Couche 4) ===
-    serial_write("\n[7/12] VFS (Couche 4)...\n");
+    serial_write("\n[7/15] VFS (Couche 4)...\n");
     run_vfs_tests();
     run_vfs_stress_tests();
 
     // === Step 8: Verifier (Couche 5) ===
-    serial_write("\n[8/12] Verifier (Couche 5)...\n");
+    serial_write("\n[8/15] Verifier (Couche 5)...\n");
     match verifier::policy::init() {
         Ok(_) => serial_write("       [OK] Policy engine loaded\n"),
         Err(e) => serial_println!("       [FAIL] Verifier: {}", e),
@@ -1095,12 +1051,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     run_verifier_tests();
 
     // === Step 9: Process Manager (Couche 6) ===
-    serial_write("\n[9/12] Process Manager (Couche 6)...\n");
+    serial_write("\n[9/15] Process Manager (Couche 6)...\n");
     process::init();
     run_process_tests();
 
     // === Step 10: Scheduler + GPU (Couche 7-8) ===
-    serial_write("\n[10/12] Scheduler (C7) + GPU (C8)...\n");
+    serial_write("\n[10/15] Scheduler (C7) + GPU (C8)...\n");
 
     // Init scheduler after processes are spawned
     scheduler::init();
@@ -1111,21 +1067,78 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     run_gpu_tests();
 
     // === Step 11: SYSCALL/SYSRET MSR Configuration (Couche 9) ===
-    serial_write("\n[11/12] Syscall MSR configuration (Couche 9)...\n");
+    serial_write("\n[11/15] Syscall MSR configuration (Couche 9)...\n");
     arch::x86_64::syscall::init();
     run_syscall_tests();
 
     // === Step 12: Context Switch (Couche 9) ===
-    serial_write("\n[12/12] Context switch support (Couche 9)...\n");
+    serial_write("\n[12/15] Context switch support (Couche 9)...\n");
     serial_write("       [OK] ASM context switch registered (switch_context)\n");
     run_context_switch_tests();
 
-    // === System Metrics ===
+    // === Step 13: Keyboard Driver (Couche 10) ===
+    serial_write("\n[13/15] PS/2 Keyboard Driver (Couche 10)...\n");
+    drivers::keyboard::init();
+    serial_write("       [OK] Keyboard driver ready\n");
+
+    // === Step 14: Cognitive Shell Init (Couche 10) ===
+    serial_write("\n[14/15] Cognitive Shell (Couche 10)...\n");
+    shell::init();
+
+    // Register Shell as kernel process
+    match process::spawn_kernel_thread("Cognitive_Shell") {
+        Ok(pid) => {
+            serial_println!("       [OK] Shell registered as PID={}", pid);
+            scheduler::enqueue_process(pid);
+        }
+        Err(e) => serial_println!("       [WARN] Shell process: {}", e),
+    }
+
+    // === Step 15: Semantic Mapper Tests (Couche 10) ===
+    serial_write("\n[15/15] Semantic Mapper Tests (Couche 10)...\n");
+    run_semantic_tests();
+
+    // === System Metrics (Updated) ===
     print_system_metrics();
+
+    // === Couche 10 Integration Test ===
+    // Drain the bus first (VFS stress tests filled it)
+    while ipc::bus::consume().is_ok() {}
+    serial_write("[INTEGRATION] Bus drained for clean Couche 10 test\n");
+
+    // Simulate user input to validate the full pipeline:
+    //   Input -> Semantic Mapper -> Cognitive Bus -> Response Display
+    serial_write("\n========================================\n");
+    serial_write("[INTEGRATION] Couche 10 Pipeline Test\n");
+    serial_write("========================================\n\n");
+
+    serial_write("[TEST-FR] Simulating: \"etat systeme\"\n");
+    shell::simulate_and_process("etat systeme");
+    serial_write("\n");
+
+    serial_write("[TEST-EN] Simulating: \"system status\"\n");
+    shell::simulate_and_process("system status");
+    serial_write("\n");
+
+    serial_write("[TEST-FR] Simulating: \"lister taches\"\n");
+    shell::simulate_and_process("lister taches");
+    serial_write("\n");
+
+    serial_write("[TEST-EN] Simulating: \"clear\"\n");
+    shell::simulate_and_process("clear");
+    serial_write("\n");
+
+    serial_write("[TEST-UNRECOGNIZED] Simulating: \"foobar random\"\n");
+    shell::simulate_and_process("foobar random");
+    serial_write("\n");
+
+    serial_write("========================================\n");
+    serial_write("[INTEGRATION] Couche 10 Pipeline Test COMPLETE\n");
+    serial_write("========================================\n");
 
     // === Boot Complete ===
     serial_write("\n========================================\n");
-    serial_write("[BOOT] AetherionOS Couche 9 READY\n");
+    serial_write("[BOOT] AetherionOS Couche 10 READY\n");
     serial_println!("  Memory: {} frames ({} KB)",
         memory_manager.frame_allocator.total_frames(),
         memory_manager.frame_allocator.total_frames() * 4);
@@ -1138,12 +1151,16 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     serial_write("  GPU: VRAM allocator active\n");
     serial_write("  Context Switch: ASM save/restore ready\n");
     serial_write("  Syscall: EFER.SCE + STAR + LSTAR + SFMASK configured\n");
+    serial_write("  Keyboard: PS/2 driver (Scancode Set 1)\n");
+    serial_write("  Shell: Bilingual Cognitive Shell (FR/EN)\n");
+    serial_write("  Semantic Mapper: 6 intent templates\n");
     serial_write("  Stack Protector: active\n");
     serial_write("  Interrupts: enabled\n");
     serial_write("========================================\n");
 
-    { let mut vga = VGA.lock(); vga.write_str("\n[OK] Couche 9 BOOT COMPLETE\n"); }
+    { let mut vga = VGA.lock(); vga.write_str("\n[OK] Couche 10 BOOT COMPLETE\n"); }
 
-    // Idle loop
-    loop { x86_64::instructions::hlt(); }
+    // Launch Cognitive Shell REPL (infinite loop)
+    // The shell will handle keyboard input and dispatch intents
+    shell::run_shell();
 }
